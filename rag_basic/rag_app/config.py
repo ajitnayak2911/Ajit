@@ -48,7 +48,7 @@ def get_settings() -> Settings:
     return Settings(
         google_api_key=api_key,
         embedding_model=_get_setting("EMBEDDING_MODEL", "gemini-embedding-001"),
-        chat_model=_get_setting("CHAT_MODEL", "gemini-2.5-flash"),
+        chat_model=_get_setting("CHAT_MODEL", "gemini-3.5-flash-lite"),
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
         retrieval_k=int(_get_setting("RETRIEVAL_K", "4")),
