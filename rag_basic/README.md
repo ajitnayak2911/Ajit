@@ -1,6 +1,6 @@
-# PDF RAG Assistant
+# DocuMind — Agentic PDF RAG Assistant
 
-A Streamlit app for indexing PDF documents and asking questions grounded in their contents. It uses Google Gemini for embeddings and answers, and Chroma for vector search.
+A Streamlit app for indexing PDF documents and asking questions grounded in their contents. It uses LangGraph agents for query analysis, retrieval grading, query rewriting, answer generation, and answer grounding, with Google Gemini and Chroma.
 
 ## Deploy on Streamlit Community Cloud
 
@@ -13,7 +13,7 @@ A Streamlit app for indexing PDF documents and asking questions grounded in thei
    ```
 
 4. Deploy. The dependencies are in `rag_basic/requirements.txt`.
-5. In the app, upload one or more PDFs in the sidebar and click **Index / refresh PDFs**.
+5. In the app, upload one or more PDFs in the sidebar and click **Index / Refresh PDFs**.
 
 The app also reads its settings from environment variables. For local development, copy `.env.example` to `.env` and set `GOOGLE_API_KEY`.
 
@@ -33,8 +33,9 @@ streamlit run app.py
 1. Extracts text from each PDF page.
 2. Splits pages into overlapping text chunks.
 3. Embeds and stores chunks in a persistent Chroma database.
-4. Retrieves relevant chunks for a question and asks Gemini to answer from that context.
-5. Shows the answer with source PDF names and page numbers.
+4. Analyzes the question, retrieves relevant chunks, and grades the evidence. If needed, it rewrites the search query and retries retrieval.
+5. Generates an answer from the retrieved evidence and checks that the answer is grounded in it.
+6. Shows the answer, source PDF names and page numbers, plus the agent execution trace.
 
 Only text-based PDFs are supported; scanned PDFs need OCR before upload. Verify important answers against the source documents.
 
@@ -50,7 +51,11 @@ rag_basic/
 │   ├── document_loader.py
 │   ├── chunker.py
 │   ├── vector_store.py
-│   └── pipeline.py
+│   ├── pipeline.py
+│   ├── agentic_pipeline.py
+│   ├── agentic_graph.py
+│   ├── agents.py
+│   └── prompts.py
 └── data/
     ├── pdfs/       # Uploaded PDFs (not committed)
     └── chroma/     # Generated vector index (not committed)
