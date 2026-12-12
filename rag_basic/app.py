@@ -4,7 +4,7 @@ from pathlib import Path
 from rag_app.config import get_settings
 from rag_app.pipeline import RAGPipeline
 
-st.set_page_config(page_title="PDF RAG Assistant", page_icon="📄", layout="wide")
+st.set_page_config(page_title="PDF RAG Assistant", page_icon="🧠", layout="wide")
 st.title("PDF RAG Assistant")
 st.caption("Upload policy or reference PDFs, index them, and ask questions grounded in their content.")
 
