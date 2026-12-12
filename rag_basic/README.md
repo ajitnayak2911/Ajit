@@ -35,7 +35,8 @@ streamlit run app.py
 3. Embeds and stores chunks in a persistent Chroma database.
 4. Analyzes the question, retrieves relevant chunks, and grades the evidence. If needed, it rewrites the search query and retries retrieval.
 5. Generates an answer from the retrieved evidence and checks that the answer is grounded in it.
-6. Shows the answer, source PDF names and page numbers, plus the agent execution trace.
+6. Resolves follow-up questions from recent chat history and asks for clarification when a reference is ambiguous.
+7. Shows the answer, source PDF names and page numbers, plus the agent execution trace.
 
 Only text-based PDFs are supported; scanned PDFs need OCR before upload. Verify important answers against the source documents.
 
@@ -55,7 +56,8 @@ rag_basic/
 │   ├── agentic_pipeline.py
 │   ├── agentic_graph.py
 │   ├── agents.py
-│   └── prompts.py
+│   ├── prompts.py
+│   └── memory.py
 └── data/
     ├── pdfs/       # Uploaded PDFs (not committed)
     └── chroma/     # Generated vector index (not committed)

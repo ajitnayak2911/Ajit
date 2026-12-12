@@ -4,6 +4,7 @@ from pathlib import Path
 
 from rag_app.config import get_settings
 from rag_app.agentic_pipeline import AgenticRAGPipeline
+from rag_app.memory import get_recent_history
 
 
 st.set_page_config(
@@ -51,7 +52,7 @@ with st.sidebar:
 
     if uploads and st.button(
         "Save uploaded PDFs",
-        use_container_width=True
+        width="stretch"
     ):
         saved = []
 
@@ -75,7 +76,7 @@ with st.sidebar:
     if st.button(
         "Index / Refresh PDFs",
         type="primary",
-        use_container_width=True
+        width="stretch"
     ):
         if not pdfs:
             st.warning("Upload at least one PDF first.")
@@ -123,6 +124,9 @@ with st.sidebar:
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
+if "pending_question" not in st.session_state:
+    st.session_state.pending_question = None
+
 
 # --------------------------------
 # Display Chat History
@@ -133,6 +137,10 @@ for message in st.session_state.messages:
     with st.chat_message(message["role"]):
 
         st.markdown(message["content"])
+
+        if message.get("contextualized_question"):
+            with st.expander("Question understood as"):
+                st.write(message["contextualized_question"])
 
         if message.get("sources"):
             with st.expander("Sources used"):
@@ -150,6 +158,13 @@ for message in st.session_state.messages:
                 )
 
 
+if st.session_state.pending_question:
+    st.info(
+        "DocuMind is waiting for clarification about: "
+        + st.session_state.pending_question
+    )
+
+
 # --------------------------------
 # Chat Input
 # --------------------------------
@@ -160,6 +175,23 @@ question = st.chat_input(
 
 
 if question:
+
+    chat_history = get_recent_history(
+        st.session_state.messages
+    )
+    pending_question = st.session_state.pending_question
+
+    if pending_question:
+        effective_question = (
+            f"Original question: {pending_question}\n"
+            f"User clarification: {question}\n"
+            "Answer the original question using the clarified subject."
+        )
+        effective_chat_history = []
+        st.session_state.pending_question = None
+    else:
+        effective_question = question
+        effective_chat_history = chat_history
 
     st.session_state.messages.append({
         "role": "user",
@@ -176,61 +208,78 @@ if question:
         ):
 
             try:
-                result = pipeline.ask(question)
+                result = pipeline.ask(
+                    effective_question,
+                    chat_history=effective_chat_history,
+                )
 
-                answer = result["answer"]
+                answer = result.get("answer", "")
                 sources = result.get("sources", [])
                 trace = result.get("trace", [])
                 retry_count = result.get("retry_count", 0)
 
-                st.markdown(answer)
-
-                # Execution Metrics
-                st.subheader("Execution Metrics")
-
-                col1, col2 = st.columns(2)
-
-                col1.metric(
-                    "Retrieval Retries",
-                    retry_count
+                clarification_required = result.get(
+                    "clarification_required",
+                    False,
                 )
 
-                col2.metric(
-                    "Sources Found",
-                    len(sources)
+                clarification_question = result.get(
+                    "clarification_question",
+                    "",
                 )
 
-                # Sources
-                if sources:
-                    with st.expander(
-                        "Sources Used",
-                        expanded=True
-                    ):
-                        for source in sources:
-                            st.write(f"📄 {source}")
+                contextualized_question = result.get(
+                    "contextualized_question",
+                    effective_question,
+                )
+
+                if clarification_required:
+                    st.session_state.pending_question = effective_question
+                    answer = clarification_question
+                    st.markdown(answer)
+                    st.session_state.messages.append({
+                        "role": "assistant",
+                        "content": answer,
+                        "clarification_required": True,
+                        "sources": [],
+                        "trace": trace,
+                        "retry_count": 0,
+                    })
                 else:
-                    st.info(
-                        "No supporting sources were identified."
-                    )
+                    st.markdown(answer)
 
-                # Agent Trace
-                with st.expander(
-                    "Agent Execution Trace",
-                    expanded=True
-                ):
-                    for index, step in enumerate(trace, start=1):
-                        st.write(f"**{index}.** {step}")
+                    if contextualized_question != question:
+                        with st.expander("Question understood as"):
+                            st.write(contextualized_question)
 
-                # Save conversation
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": answer,
-                    "sources": sources,
-                    "trace": trace,
-                    "retry_count": retry_count
-                })
+                    st.subheader("Execution Metrics")
+                    col1, col2 = st.columns(2)
+                    col1.metric("Retrieval retries", retry_count)
+                    col2.metric("Sources found", len(sources))
+
+                    if sources:
+                        with st.expander("Sources used", expanded=True):
+                            for source in sources:
+                                st.write(f"📄 {source}")
+                    else:
+                        st.info("No supporting sources were identified.")
+
+                    with st.expander("Agent execution trace", expanded=True):
+                        for index, step in enumerate(trace, start=1):
+                            st.write(f"**{index}.** {step}")
+
+                    st.session_state.messages.append({
+                        "role": "assistant",
+                        "content": answer,
+                        "sources": sources,
+                        "trace": trace,
+                        "retry_count": retry_count,
+                        "contextualized_question": contextualized_question,
+                    })
 
             except Exception as exc:
+                if pending_question:
+                    st.session_state.pending_question = pending_question
 
                 error_message = f"RAG request failed: {exc}"
 

@@ -5,6 +5,8 @@ from .prompts import (
     QUERY_REWRITE_PROMPT,
     ANSWER_GENERATION_PROMPT,
     ANSWER_EVALUATION_PROMPT,
+    QUESTION_CONTEXTUALIZATION_PROMPT,
+    AMBIGUITY_DETECTION_PROMPT,
 )
 
 
@@ -68,3 +70,27 @@ def evaluate_answer(llm, question, context, answer):
     )
     result = get_text(llm.invoke(prompt)).upper()
     return result.startswith("YES")
+
+
+def contextualize_question(llm, question, chat_history):
+    if not chat_history or chat_history.strip() == "No previous conversation.":
+        return question
+
+    prompt = QUESTION_CONTEXTUALIZATION_PROMPT.format(
+        chat_history=chat_history,
+        question=question,
+    )
+    result = get_text(llm.invoke(prompt))
+    return result or question
+
+
+def check_question_ambiguity(llm, question, chat_history):
+    if not chat_history or chat_history.strip() == "No previous conversation.":
+        return False
+
+    prompt = AMBIGUITY_DETECTION_PROMPT.format(
+        chat_history=chat_history,
+        question=question,
+    )
+    result = get_text(llm.invoke(prompt)).strip().upper()
+    return result.startswith("AMBIGUOUS")

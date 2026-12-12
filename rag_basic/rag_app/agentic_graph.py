@@ -4,12 +4,16 @@ from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
 
 from .agents import (
+    check_question_ambiguity,
+    contextualize_question,
     run_query_analysis,
     grade_retrieval,
     rewrite_query,
     generate_answer,
     evaluate_answer,
 )
+
+from .memory import format_chat_history
 
 MAX_RETRIES = 1
 
@@ -20,7 +24,9 @@ NO_EVIDENCE_ANSWER = (
 
 
 class AgentState(TypedDict, total=False):
+    original_question: str
     question: str
+    chat_history: list
     search_query: str
     documents: list
     context: str
@@ -29,10 +35,84 @@ class AgentState(TypedDict, total=False):
     retry_count: int
     retrieval_relevant: bool
     answer_grounded: bool
+    clarification_required: bool
+    clarification_question: str
     trace: list
 
 
 def create_agentic_graph(llm, vector_store, retrieval_k=4):
+
+    def detect_question_ambiguity(state):
+        original_question = state.get(
+            "original_question",
+            state["question"],
+        )
+
+        chat_history = format_chat_history(
+            state.get("chat_history", [])
+        )
+
+        is_ambiguous = check_question_ambiguity(
+            llm,
+            original_question,
+            chat_history,
+        )
+
+        return {
+            "clarification_required": is_ambiguous,
+            "clarification_question": (
+                "Your question could refer to more than one "
+                "subject in our conversation. Which subject "
+                "are you referring to?"
+                if is_ambiguous
+                else ""
+            ),
+            "trace": state.get("trace", [])
+            + [
+                "Ambiguity detection: "
+                + (
+                    "clarification required."
+                    if is_ambiguous
+                    else "question is clear."
+                )
+            ],
+        }
+
+    def decide_after_ambiguity_check(state):
+        if state.get("clarification_required"):
+            return "clarify"
+
+        return "continue"
+
+    def contextualize_user_question(state):
+        original_question = state.get(
+            "original_question",
+            state["question"],
+        )
+
+        chat_history = format_chat_history(
+            state.get("chat_history", [])
+        )
+
+        resolved_question = contextualize_question(
+            llm,
+            original_question,
+            chat_history,
+        )
+
+        return {
+            "original_question": original_question,
+            "question": resolved_question,
+            "trace": state.get("trace", [])
+            + [
+                "Question contextualization: "
+                + (
+                    "follow-up question resolved."
+                    if resolved_question != original_question
+                    else "no contextual changes required."
+                )
+            ],
+        }
 
     def analyze_question(state):
         query = run_query_analysis(llm, state["question"])
@@ -51,9 +131,17 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
 
         documents = [doc for doc, score in matches]
 
-        context_parts = []
-        sources = []
-        seen = set()
+        return {
+            "documents": documents,
+            "context": "",
+            "sources": [],
+            "trace": state.get("trace", [])
+            + [f"Retrieval: found {len(documents)} chunks."]
+        }
+
+    def grade_documents(state):
+        documents = state.get("documents", [])
+        relevant_documents = []
 
         for doc in documents:
             filename = doc.metadata.get(
@@ -61,45 +149,47 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
                 doc.metadata.get("source", "Unknown file"),
             )
             page = doc.metadata.get("page", "Unknown page")
+            chunk_context = (
+                f"[Source: {filename}, page: {page}]\n"
+                f"{doc.page_content}"
+            )
 
+            if grade_retrieval(
+                llm,
+                state["question"],
+                chunk_context,
+            ):
+                relevant_documents.append(doc)
+
+        context_parts = []
+        sources = []
+        seen = set()
+
+        for doc in relevant_documents:
+            filename = doc.metadata.get(
+                "file_name",
+                doc.metadata.get("source", "Unknown file"),
+            )
+            page = doc.metadata.get("page", "Unknown page")
             context_parts.append(
                 f"[Source: {filename}, page: {page}]\n"
                 f"{doc.page_content}"
             )
 
             label = f"{filename}, page {page}"
-
             if label not in seen:
                 seen.add(label)
                 sources.append(label)
 
         return {
-            "documents": documents,
+            "documents": relevant_documents,
             "context": "\n\n".join(context_parts),
             "sources": sources,
-            "trace": state.get("trace", [])
-            + [f"Retrieval: found {len(documents)} chunks."]
-        }
-
-    def grade_documents(state):
-        context = state.get("context", "")
-
-        relevant = False
-
-        if context:
-            relevant = grade_retrieval(
-                llm,
-                state["question"],
-                context,
-            )
-
-        return {
-            "retrieval_relevant": relevant,
+            "retrieval_relevant": bool(relevant_documents),
             "trace": state.get("trace", [])
             + [
-                "Retrieval grading: "
-                + ("relevant evidence found." if relevant
-                   else "insufficient evidence.")
+                f"Retrieval grading: {len(relevant_documents)} "
+                f"of {len(documents)} chunks passed relevance checks."
             ]
         }
 
@@ -181,7 +271,26 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
     workflow.add_node("evaluate", evaluate_response)
     workflow.add_node("no_evidence", return_no_evidence)
 
-    workflow.add_edge(START, "analyze")
+    workflow.add_node(
+        "ambiguity_check",
+        detect_question_ambiguity,
+    )
+    workflow.add_node(
+        "contextualize",
+        contextualize_user_question,
+    )
+
+    workflow.add_edge(START, "ambiguity_check")
+    workflow.add_conditional_edges(
+        "ambiguity_check",
+        decide_after_ambiguity_check,
+        {
+            "clarify": END,
+            "continue": "contextualize",
+        },
+    )
+
+    workflow.add_edge("contextualize", "analyze")
     workflow.add_edge("analyze", "retrieve")
     workflow.add_edge("retrieve", "grade")
 

@@ -14,14 +14,20 @@ class AgenticRAGPipeline(RAGPipeline):
             retrieval_k=settings.retrieval_k,
         )
 
-    def ask(self, question: str) -> dict:
+    def ask(
+        self,
+        question: str,
+        chat_history: list | None = None,
+    ) -> dict:
         question = question.strip()
 
         if not question:
             raise ValueError("Enter a question.")
 
         initial_state = {
+            "original_question": question,
             "question": question,
+            "chat_history": chat_history or [],
             "search_query": question,
             "documents": [],
             "context": "",
@@ -30,6 +36,8 @@ class AgenticRAGPipeline(RAGPipeline):
             "retry_count": 0,
             "retrieval_relevant": False,
             "answer_grounded": False,
+            "clarification_required": False,
+            "clarification_question": "",
             "trace": [],
         }
 
@@ -40,4 +48,16 @@ class AgenticRAGPipeline(RAGPipeline):
             "sources": result.get("sources", []),
             "trace": result.get("trace", []),
             "retry_count": result.get("retry_count", 0),
+            "contextualized_question": result.get(
+                "question",
+                question,
+            ),
+            "clarification_required": result.get(
+                "clarification_required",
+                False,
+            ),
+            "clarification_question": result.get(
+                "clarification_question",
+                "",
+            ),
         }

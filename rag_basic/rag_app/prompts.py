@@ -124,3 +124,34 @@ Evidence:
 Proposed answer:
 {answer}
 """
+
+
+QUESTION_CONTEXTUALIZATION_PROMPT = """
+You rewrite a follow-up question as a standalone question using
+only the supplied conversation history.
+
+Keep the user's intent unchanged. Do not answer the question.
+If the question is already standalone, return it unchanged.
+Return only the standalone question.
+
+Conversation history:
+{chat_history}
+
+Follow-up question:
+{question}
+"""
+
+
+AMBIGUITY_DETECTION_PROMPT = """
+Determine whether the user's question refers ambiguously to
+multiple plausible subjects in the conversation history.
+
+Return only AMBIGUOUS if clarification is needed, otherwise
+return CLEAR.
+
+Conversation history:
+{chat_history}
+
+User question:
+{question}
+"""
