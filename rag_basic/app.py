@@ -5,6 +5,7 @@ from pathlib import Path
 from rag_app.config import get_settings
 from rag_app.agentic_pipeline import AgenticRAGPipeline
 from rag_app.memory import get_recent_history
+from rag_app.ui_errors import classify_ui_error
 
 
 st.set_page_config(
@@ -30,11 +31,15 @@ try:
     settings = get_settings()
     pipeline = load_pipeline()
 except Exception as exc:
-    st.error(f"Could not initialize RAG: {exc}")
+    error = classify_ui_error(exc)
+    st.error(error.message)
     st.stop()
 
 
 settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+
+if "indexing_failure_outcome" not in st.session_state:
+    st.session_state.indexing_failure_outcome = None
 
 
 # --------------------------------
@@ -52,7 +57,7 @@ with st.sidebar:
 
     if uploads and st.button(
         "Save uploaded PDFs",
-        width="stretch"
+        use_container_width=True
     ):
         saved = []
 
@@ -73,10 +78,32 @@ with st.sidebar:
     for pdf in pdfs:
         st.caption(f"• {pdf.name}")
 
+    if not pipeline.index_state.healthy:
+        st.error(
+            "The document index is unavailable. "
+            "Administrator review is required."
+        )
+
+    persisted_outcome = (
+        st.session_state.indexing_failure_outcome
+    )
+
+    if persisted_outcome and not pipeline.index_state.healthy:
+
+        for severity, message in persisted_outcome:
+
+            if severity == "warning":
+                st.warning(message)
+            elif severity == "info":
+                st.info(message)
+            else:
+                st.error(message)
+
     if st.button(
         "Index / Refresh PDFs",
         type="primary",
-        width="stretch"
+        use_container_width=True,
+        disabled=not pipeline.index_state.healthy
     ):
         if not pdfs:
             st.warning("Upload at least one PDF first.")
@@ -85,30 +112,127 @@ with st.sidebar:
             status = st.empty()
 
             indexed_chunks = 0
+            successful = 0
+            committed_with_warnings = 0
+            failed_documents = 0
+            attempted = 0
             errors = []
 
             for i, pdf in enumerate(pdfs, start=1):
+
+                attempted += 1
+                stop_batch = False
+
                 status.write(
                     f"Processing {pdf.name} ({i}/{len(pdfs)})..."
                 )
 
                 try:
                     indexed_chunks += pipeline.index_pdf(pdf)
+                    successful += 1
+
                 except Exception as exc:
-                    errors.append(f"{pdf.name}: {exc}")
+
+                    error = classify_ui_error(exc)
+
+                    errors.append((pdf.name, error))
+
+                    if error.document_committed:
+                        committed_with_warnings += 1
+                    else:
+                        failed_documents += 1
+
+                    stop_batch = error.stop_indexing
 
                 progress.progress(i / len(pdfs))
 
+                if stop_batch:
+                    break
+
             status.empty()
 
-            if errors:
-                for error in errors:
-                    st.error(error)
+            skipped = len(pdfs) - attempted
 
-            st.success(
-                f"Indexing completed. "
-                f"Chunks added/refreshed: {indexed_chunks}"
+            for filename, error in errors:
+
+                message = f"{filename}: {error.message}"
+
+                if error.severity == "warning":
+                    st.warning(message)
+                else:
+                    st.error(message)
+
+            summary = (
+                f"PDFs: {len(pdfs)} | "
+                f"Attempted: {attempted} | "
+                f"Successful: {successful} | "
+                f"Committed with warnings: "
+                f"{committed_with_warnings} | "
+                f"Failed: {failed_documents} | "
+                f"Skipped: {skipped} | "
+                f"Confirmed chunks: {indexed_chunks}"
             )
+
+            if successful == len(pdfs):
+                st.success("Indexing completed. " + summary)
+
+            elif successful or committed_with_warnings:
+                st.warning(
+                    "Indexing completed with issues. "
+                    + summary
+                )
+
+            else:
+                st.error(
+                    "Indexing did not complete successfully. "
+                    + summary
+                )
+
+            if skipped:
+                st.info(
+                    f"{skipped} remaining PDF(s) "
+                    "were not attempted."
+                )
+
+            if not pipeline.index_state.healthy:
+
+                persisted_outcome = [
+                    (
+                        error.severity,
+                        f"{filename}: {error.message}",
+                    )
+                    for filename, error in errors
+                ]
+
+                if successful or committed_with_warnings:
+
+                    persisted_outcome.append((
+                        "warning",
+                        "Indexing completed with issues. "
+                        + summary,
+                    ))
+
+                else:
+
+                    persisted_outcome.append((
+                        "error",
+                        "Indexing did not complete successfully. "
+                        + summary,
+                    ))
+
+                if skipped:
+
+                    persisted_outcome.append((
+                        "info",
+                        f"{skipped} remaining PDF(s) "
+                        "were not attempted.",
+                    ))
+
+                st.session_state.indexing_failure_outcome = (
+                    persisted_outcome
+                )
+
+                st.rerun()
 
     st.divider()
 
@@ -136,7 +260,15 @@ for message in st.session_state.messages:
 
     with st.chat_message(message["role"]):
 
-        st.markdown(message["content"])
+        if message.get("is_error"):
+
+            if message.get("error_severity") == "warning":
+                st.warning(message["content"])
+            else:
+                st.error(message["content"])
+
+        else:
+            st.markdown(message["content"])
 
         if message.get("contextualized_question"):
             with st.expander("Question understood as"):
@@ -158,6 +290,10 @@ for message in st.session_state.messages:
                 )
 
 
+# --------------------------------
+# Pending Clarification Indicator
+# --------------------------------
+
 if st.session_state.pending_question:
     st.info(
         "DocuMind is waiting for clarification about: "
@@ -170,25 +306,53 @@ if st.session_state.pending_question:
 # --------------------------------
 
 question = st.chat_input(
-    "Ask a question about your indexed PDFs..."
+    "Ask a question about your indexed PDFs...",
+    disabled=not pipeline.index_state.healthy
 )
 
 
 if question:
 
+    # Capture previous conversation BEFORE adding current question.
+    context_messages = []
+
+    for previous_message in st.session_state.messages:
+
+        if previous_message.get("is_error"):
+
+            if (
+                context_messages
+                and context_messages[-1].get("role") == "user"
+            ):
+                context_messages.pop()
+
+            continue
+
+        context_messages.append(previous_message)
+
     chat_history = get_recent_history(
-        st.session_state.messages
+        context_messages
     )
+
+    # Check whether the user is answering a clarification request.
     pending_question = st.session_state.pending_question
 
     if pending_question:
+
+        # Combine the original question with the user's clarification.
         effective_question = (
             f"Original question: {pending_question}\n"
             f"User clarification: {question}\n"
             "Answer the original question using the clarified subject."
         )
+
+        # The combined question is standalone.
+        # Avoid rechecking ambiguity against the older conversation.
         effective_chat_history = []
+
+        # Clear the pending question before processing.
         st.session_state.pending_question = None
+
     else:
         effective_question = question
         effective_chat_history = chat_history
@@ -210,7 +374,7 @@ if question:
             try:
                 result = pipeline.ask(
                     effective_question,
-                    chat_history=effective_chat_history,
+                    chat_history=effective_chat_history
                 )
 
                 answer = result.get("answer", "")
@@ -220,73 +384,126 @@ if question:
 
                 clarification_required = result.get(
                     "clarification_required",
-                    False,
+                    False
                 )
 
                 clarification_question = result.get(
                     "clarification_question",
-                    "",
+                    ""
                 )
 
                 contextualized_question = result.get(
                     "contextualized_question",
-                    effective_question,
+                    effective_question
                 )
 
+                # --------------------------------
+                # Clarification Required
+                # --------------------------------
+
                 if clarification_required:
-                    st.session_state.pending_question = effective_question
+
+                    # Save the original question for the next turn.
+                    st.session_state.pending_question = (
+                        effective_question
+                    )
+
                     answer = clarification_question
+
                     st.markdown(answer)
+
                     st.session_state.messages.append({
                         "role": "assistant",
                         "content": answer,
                         "clarification_required": True,
                         "sources": [],
                         "trace": trace,
-                        "retry_count": 0,
+                        "retry_count": 0
                     })
+
+                # --------------------------------
+                # Normal Answer
+                # --------------------------------
+
                 else:
+
                     st.markdown(answer)
 
+                    # Display contextualized question
                     if contextualized_question != question:
                         with st.expander("Question understood as"):
                             st.write(contextualized_question)
 
+                    # Execution Metrics
                     st.subheader("Execution Metrics")
-                    col1, col2 = st.columns(2)
-                    col1.metric("Retrieval retries", retry_count)
-                    col2.metric("Sources found", len(sources))
 
+                    col1, col2 = st.columns(2)
+
+                    col1.metric(
+                        "Retrieval Retries",
+                        retry_count
+                    )
+
+                    col2.metric(
+                        "Sources Found",
+                        len(sources)
+                    )
+
+                    # Sources
                     if sources:
-                        with st.expander("Sources used", expanded=True):
+                        with st.expander(
+                            "Sources Used",
+                            expanded=True
+                        ):
                             for source in sources:
                                 st.write(f"📄 {source}")
                     else:
-                        st.info("No supporting sources were identified.")
+                        st.info(
+                            "No supporting sources were identified."
+                        )
 
-                    with st.expander("Agent execution trace", expanded=True):
+                    # Agent Trace
+                    with st.expander(
+                        "Agent Execution Trace",
+                        expanded=True
+                    ):
                         for index, step in enumerate(trace, start=1):
                             st.write(f"**{index}.** {step}")
 
+                    # Save conversation
                     st.session_state.messages.append({
                         "role": "assistant",
                         "content": answer,
                         "sources": sources,
                         "trace": trace,
                         "retry_count": retry_count,
-                        "contextualized_question": contextualized_question,
+                        "contextualized_question": contextualized_question
                     })
 
             except Exception as exc:
+
+                # Restore the pending question if clarification
+                # processing failed, so the user can try again.
                 if pending_question:
-                    st.session_state.pending_question = pending_question
+                    st.session_state.pending_question = (
+                        pending_question
+                    )
 
-                error_message = f"RAG request failed: {exc}"
+                error = classify_ui_error(exc)
 
-                st.error(error_message)
+                if error.severity == "warning":
+                    st.warning(error.message)
+                else:
+                    st.error(error.message)
 
                 st.session_state.messages.append({
                     "role": "assistant",
-                    "content": error_message,
-                    "sources": []
+                    "content": error.message,
+                    "sources": [],
+                    "is_error": True,
+                    "error_category": error.category,
+                    "error_severity": error.severity
                 })
+
+                if not pipeline.index_state.healthy:
+                    st.rerun()

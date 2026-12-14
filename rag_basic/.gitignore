@@ -1,9 +1,29 @@
+# Environment and secrets
 .env
-.streamlit/secrets.toml
-.venv/
+.env.*
+!.env.example
+.streamlit/
+
+# Python virtual environments
 venv/
+.venv/
+
+# Python generated files
 __pycache__/
 *.py[cod]
-data/pdfs/*.pdf
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Development backups
+*.bak
+
+# Private documents and database storage
+data/pdfs/*
+!data/pdfs/.gitkeep
 data/chroma/
+data/backups/
+
+# Operating system files
 .DS_Store
+Thumbs.db

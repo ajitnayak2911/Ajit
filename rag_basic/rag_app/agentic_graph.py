@@ -7,19 +7,30 @@ from .agents import (
     check_question_ambiguity,
     contextualize_question,
     run_query_analysis,
-    grade_retrieval,
+    grade_retrieval_batch,
     rewrite_query,
     generate_answer,
+    correct_answer,
     evaluate_answer,
 )
 
+from .context_builder import format_document_context
 from .memory import format_chat_history
 
+
 MAX_RETRIES = 1
+MAX_CORRECTION_ATTEMPTS = 1
 
 NO_EVIDENCE_ANSWER = (
     "I don't know based on the provided documents. "
     "The available evidence was insufficient to answer this question."
+)
+
+
+VALIDATION_FAILED_ANSWER = (
+    "I couldn't validate a reliable answer using "
+    "the retrieved documents. Please rephrase your "
+    "question or provide additional supporting documents."
 )
 
 
@@ -33,6 +44,7 @@ class AgentState(TypedDict, total=False):
     sources: list
     answer: str
     retry_count: int
+    correction_count: int
     retrieval_relevant: bool
     answer_grounded: bool
     clarification_required: bool
@@ -40,7 +52,12 @@ class AgentState(TypedDict, total=False):
     trace: list
 
 
-def create_agentic_graph(llm, vector_store, retrieval_k=4):
+def create_agentic_graph(
+    llm,
+    vector_store,
+    retrieval_k=4,
+    hybrid_retriever=None,
+):
 
     def detect_question_ambiguity(state):
         original_question = state.get(
@@ -115,7 +132,10 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
         }
 
     def analyze_question(state):
-        query = run_query_analysis(llm, state["question"])
+        query = run_query_analysis(
+            llm,
+            state["question"],
+        )
 
         return {
             "search_query": query,
@@ -124,10 +144,23 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
         }
 
     def retrieve_documents(state):
-        matches = vector_store.similarity_search_with_score(
-            state["search_query"],
-            k=retrieval_k,
-        )
+        query = state["search_query"]
+
+        if hybrid_retriever is not None:
+            matches = hybrid_retriever.retrieve(
+                query,
+                k=retrieval_k,
+            )
+
+            retrieval_mode = "Hybrid (Dense + BM25 + RRF)"
+
+        else:
+            matches = vector_store.similarity_search_with_score(
+                query,
+                k=retrieval_k,
+            )
+
+            retrieval_mode = "Dense"
 
         documents = [doc for doc, score in matches]
 
@@ -136,50 +169,75 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
             "context": "",
             "sources": [],
             "trace": state.get("trace", [])
-            + [f"Retrieval: found {len(documents)} chunks."]
+            + [
+                f"Retrieval [{retrieval_mode}]: "
+                f"found {len(documents)} chunks."
+            ]
         }
 
     def grade_documents(state):
         documents = state.get("documents", [])
-        relevant_documents = []
 
-        for doc in documents:
-            filename = doc.metadata.get(
-                "file_name",
-                doc.metadata.get("source", "Unknown file"),
-            )
-            page = doc.metadata.get("page", "Unknown page")
-            chunk_context = (
-                f"[Source: {filename}, page: {page}]\n"
-                f"{doc.page_content}"
-            )
-
-            if grade_retrieval(
-                llm,
-                state["question"],
-                chunk_context,
-            ):
-                relevant_documents.append(doc)
+        # Grade all retrieved chunks in a single LLM call.
+        relevant_documents = grade_retrieval_batch(
+            llm,
+            state["question"],
+            documents,
+        )
 
         context_parts = []
         sources = []
         seen = set()
+        enriched_count = 0
 
         for doc in relevant_documents:
+
             filename = doc.metadata.get(
                 "file_name",
                 doc.metadata.get("source", "Unknown file"),
             )
-            page = doc.metadata.get("page", "Unknown page")
-            context_parts.append(
-                f"[Source: {filename}, page: {page}]\n"
-                f"{doc.page_content}"
+
+            page = doc.metadata.get(
+                "page",
+                "Unknown page",
             )
 
+            # Build enriched evidence using the shared formatter.
+            context_parts.append(
+                format_document_context(doc)
+            )
+
+            # Retain the retrieved passage source.
             label = f"{filename}, page {page}"
+
             if label not in seen:
                 seen.add(label)
                 sources.append(label)
+
+            # Track introductory document context.
+            document_context = doc.metadata.get(
+                "document_context",
+                "",
+            )
+
+            context_page = doc.metadata.get(
+                "document_context_page"
+            )
+
+            if document_context:
+                enriched_count += 1
+
+                # Retain the introductory context source page.
+                if context_page is not None:
+                    context_label = (
+                        f"{filename}, page {context_page}"
+                    )
+
+                    if context_label not in seen:
+                        seen.add(context_label)
+                        sources.append(context_label)
+
+        grading_calls = 1 if documents else 0
 
         return {
             "documents": relevant_documents,
@@ -188,8 +246,16 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
             "retrieval_relevant": bool(relevant_documents),
             "trace": state.get("trace", [])
             + [
-                f"Retrieval grading: {len(relevant_documents)} "
-                f"of {len(documents)} chunks passed relevance checks."
+                f"Batch retrieval grading: "
+                f"{len(relevant_documents)} of "
+                f"{len(documents)} chunks passed "
+                f"relevance checks using "
+                f"{grading_calls} LLM call(s).",
+
+                f"Context enrichment: "
+                f"{enriched_count} of "
+                f"{len(relevant_documents)} selected chunks "
+                f"contain introductory document context."
             ]
         }
 
@@ -229,6 +295,30 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
             + ["Answer generation: response generated."]
         }
 
+    def correct_response(state):
+        correction_count = state.get(
+            "correction_count", 0
+        ) + 1
+
+        corrected_answer = correct_answer(
+            llm,
+            state["question"],
+            state["context"],
+            state["answer"],
+        )
+
+        return {
+            "answer": corrected_answer,
+            "answer_grounded": False,
+            "correction_count": correction_count,
+            "trace": state.get("trace", [])
+            + [
+                f"Answer correction: attempt "
+                f"{correction_count} of "
+                f"{MAX_CORRECTION_ATTEMPTS} completed."
+            ],
+        }
+
     def evaluate_response(state):
         grounded = evaluate_answer(
             llm,
@@ -237,21 +327,59 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
             state["answer"],
         )
 
+        normalized_answer = " ".join(
+            state["answer"].split()
+        ).casefold().replace("\u2019", "'")
+
+        recognized_abstentions = {
+            "i don't know based on the provided documents.",
+            "i don't know based on the provided documents",
+            " ".join(
+                NO_EVIDENCE_ANSWER.split()
+            ).casefold(),
+        }
+
+        if (
+            grounded
+            and normalized_answer in recognized_abstentions
+        ):
+            return {
+                "answer": NO_EVIDENCE_ANSWER,
+                "answer_grounded": True,
+                "sources": [],
+                "trace": state.get("trace", [])
+                + [
+                    "Answer evaluation: justified abstention accepted.",
+                    "Final decision: insufficient evidence.",
+                ],
+            }
+
         return {
             "answer_grounded": grounded,
             "trace": state.get("trace", [])
             + [
                 "Answer evaluation: "
-                + ("supported by retrieved evidence."
-                   if grounded else "not sufficiently supported.")
-            ]
+                + (
+                    "supported by retrieved evidence."
+                    if grounded
+                    else "not sufficiently supported."
+                )
+            ],
         }
 
     def decide_after_evaluation(state):
         if state.get("answer_grounded"):
             return "finish"
 
-        return "no_evidence"
+        if (
+            state.get("retrieval_relevant")
+            and state.get("context", "").strip()
+            and state.get("correction_count", 0)
+            < MAX_CORRECTION_ATTEMPTS
+        ):
+            return "correct"
+
+        return "validation_failed"
 
     def return_no_evidence(state):
         return {
@@ -261,7 +389,26 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
             + ["Final decision: insufficient evidence."]
         }
 
+    def return_validation_failed(state):
+        return {
+            "answer": VALIDATION_FAILED_ANSWER,
+            "answer_grounded": False,
+            "sources": [],
+            "trace": state.get("trace", [])
+            + ["Final decision: answer validation failed."]
+        }
+
     workflow = StateGraph(AgentState)
+
+    workflow.add_node(
+        "ambiguity_check",
+        detect_question_ambiguity,
+    )
+
+    workflow.add_node(
+        "contextualize",
+        contextualize_user_question,
+    )
 
     workflow.add_node("analyze", analyze_question)
     workflow.add_node("retrieve", retrieve_documents)
@@ -269,18 +416,15 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
     workflow.add_node("rewrite", rewrite_search)
     workflow.add_node("generate", generate_response)
     workflow.add_node("evaluate", evaluate_response)
+    workflow.add_node("correct", correct_response)
     workflow.add_node("no_evidence", return_no_evidence)
-
     workflow.add_node(
-        "ambiguity_check",
-        detect_question_ambiguity,
-    )
-    workflow.add_node(
-        "contextualize",
-        contextualize_user_question,
+        "validation_failed",
+        return_validation_failed,
     )
 
     workflow.add_edge(START, "ambiguity_check")
+
     workflow.add_conditional_edges(
         "ambiguity_check",
         decide_after_ambiguity_check,
@@ -306,16 +450,19 @@ def create_agentic_graph(llm, vector_store, retrieval_k=4):
 
     workflow.add_edge("rewrite", "retrieve")
     workflow.add_edge("generate", "evaluate")
+    workflow.add_edge("correct", "evaluate")
 
     workflow.add_conditional_edges(
         "evaluate",
         decide_after_evaluation,
         {
             "finish": END,
-            "no_evidence": "no_evidence",
+            "correct": "correct",
+            "validation_failed": "validation_failed",
         },
     )
 
     workflow.add_edge("no_evidence", END)
+    workflow.add_edge("validation_failed", END)
 
     return workflow.compile()

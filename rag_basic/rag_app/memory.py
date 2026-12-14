@@ -2,7 +2,11 @@ MAX_HISTORY_MESSAGES = 6
 
 
 def get_recent_history(messages: list) -> list:
-    """Return recent user and assistant messages for context."""
+    """
+    Return recent user and assistant messages
+    for conversational context.
+    """
+
     history = []
 
     for message in messages:
@@ -12,14 +16,18 @@ def get_recent_history(messages: list) -> list:
         if role in ("user", "assistant") and content:
             history.append({
                 "role": role,
-                "content": content,
+                "content": content
             })
 
     return history[-MAX_HISTORY_MESSAGES:]
 
 
 def format_chat_history(messages: list) -> str:
-    """Format recent conversation turns for the agent prompts."""
+    """
+    Convert conversation messages into readable text
+    for the contextualization agent.
+    """
+
     history = get_recent_history(messages)
 
     if not history:
